@@ -251,7 +251,7 @@ jobs:
           **Verify OCI catalog artifact**
           \`\`\`bash
           cosign verify \\
-            --certificate-identity-regexp "^https://github\\.com/oakwood-commons/\\.github/\\.github/workflows/plugin-release\\.yml@refs/tags/v1(\\.[0-9]+\\.[0-9]+)?$" \\
+            --certificate-identity-regexp "^https://github\\.com/oakwood-commons/scafctl/\\.github/workflows/sign-plugin\\.yml@refs/tags/sign-plugin/v[0-9]+$" \\
             --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \\
             --certificate-github-workflow-repository "${GITHUB_REPO}" \\
             --certificate-github-workflow-ref "refs/tags/${TAG}" \\
@@ -532,18 +532,102 @@ jobs:
           echo "Published ${ARTIFACT_REF}"
           echo "artifact_ref=${ARTIFACT_REF}" >> "${GITHUB_OUTPUT}"
 
-      - name: Refresh catalog index
+  sign-catalog:
+    name: Sign OCI Artifact
+    needs: publish-catalog
+    if: needs.publish-catalog.outputs.artifact_ref != ''
+    # Keep the major tag ref (not a commit SHA) so Fulcio's OIDC SAN matches
+    # scafctl's trust policy (@refs/tags/sign-plugin/v[0-9]+$).
+    uses: oakwood-commons/scafctl/.github/workflows/sign-plugin.yml@sign-plugin/v1 # zizmor: ignore[unpinned-uses]
+    permissions:
+      id-token: write
+      packages: write
+    with:
+      image-ref: ${{ needs.publish-catalog.outputs.artifact_ref }}
+
+  refresh-index:
+    name: Refresh Catalog Index
+    needs: [publish-catalog, sign-catalog]
+    if: needs.sign-catalog.result == 'success' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Install scafctl
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCAFCTL_VERSION: ${{ inputs.scafctl_version }}
+        run: |
+          set -euo pipefail
+
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "${TMP_DIR}"' EXIT
+
+          if [[ "${SCAFCTL_VERSION}" == "latest" ]]; then
+            gh release download \
+              --repo oakwood-commons/scafctl \
+              --pattern 'scafctl_*_Linux_x86_64.tar.gz' \
+              --pattern 'scafctl_*_SHA256SUMS' \
+              --dir "${TMP_DIR}"
+          else
+            gh release download "${SCAFCTL_VERSION}" \
+              --repo oakwood-commons/scafctl \
+              --pattern 'scafctl_*_Linux_x86_64.tar.gz' \
+              --pattern 'scafctl_*_SHA256SUMS' \
+              --dir "${TMP_DIR}"
+          fi
+
+          (
+            cd "${TMP_DIR}"
+            sha256sum --ignore-missing -c scafctl_*_SHA256SUMS
+          )
+
+          tar xzf "${TMP_DIR}"/scafctl_*_Linux_x86_64.tar.gz -C "${TMP_DIR}"
+          sudo install -m 0755 "${TMP_DIR}/scafctl" /usr/local/bin/scafctl
+          scafctl version
+
+      - name: Extract registry host
+        id: meta
         shell: bash
         env:
           CATALOG_REGISTRY: ${{ inputs.catalog_registry }}
         run: |
           set -euo pipefail
 
-          VERSION="${GITHUB_REF#refs/tags/v}"
-          if [[ "${VERSION}" == *-* ]]; then
-            echo "Skipping catalog index refresh for prerelease version ${VERSION}."
-            exit 0
+          OCI_PREFIX="${CATALOG_REGISTRY#oci://}"
+          echo "registry_host=${OCI_PREFIX%%/*}" >> "${GITHUB_OUTPUT}"
+
+      - name: Log in to OCI registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ steps.meta.outputs.registry_host }}
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Verify Docker config authentication
+        # scafctl reads OCI credentials from ~/.docker/config.json.
+        shell: bash
+        env:
+          REGISTRY_HOST: ${{ steps.meta.outputs.registry_host }}
+        run: |
+          set -euo pipefail
+
+          if ! jq -e --arg host "${REGISTRY_HOST}" \
+            '.auths[$host].auth | type == "string" and length > 0' \
+            "${HOME}/.docker/config.json" >/dev/null 2>&1; then
+            echo "::error::Expected ${REGISTRY_HOST} credentials in ${HOME}/.docker/config.json after docker/login-action."
+            exit 1
           fi
+
+      - name: Refresh catalog index
+        shell: bash
+        env:
+          CATALOG_REGISTRY: ${{ inputs.catalog_registry }}
+        run: |
+          set -euo pipefail
 
           delays=(2 6 14)
           attempt=0
@@ -569,119 +653,3 @@ jobs:
             echo "::warning::catalog index push attempt ${attempt} failed; retrying in ${delay}s..."
             sleep "${delay}"
           done
-
-  sign-catalog:
-    name: Sign OCI Artifact
-    needs: publish-catalog
-    if: needs.publish-catalog.outputs.artifact_ref != ''
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      packages: write
-      id-token: write
-    steps:
-      - name: Install Cosign
-        # Pin cosign v2.6.x to match scafctl's cosign/v2 signature verifier.
-        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-        with:
-          cosign-release: 'v2.6.3'
-
-      - name: Install crane
-        uses: imjasonh/setup-crane@feee3b6bb0d4c68370f256a4502498c9227e5c6b # v0.7
-
-      - name: Extract registry host
-        id: meta
-        shell: bash
-        env:
-          CATALOG_REGISTRY: ${{ inputs.catalog_registry }}
-        run: |
-          set -euo pipefail
-
-          OCI_PREFIX="${CATALOG_REGISTRY#oci://}"
-          echo "registry_host=${OCI_PREFIX%%/*}" >> "${GITHUB_OUTPUT}"
-
-      - name: Log in to OCI registry
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ${{ steps.meta.outputs.registry_host }}
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
-
-      - name: Sign artifact with cosign (keyless)
-        shell: bash
-        env:
-          ARTIFACT_REF: ${{ needs.publish-catalog.outputs.artifact_ref }}
-        run: |
-          set -euo pipefail
-
-          cosign sign --yes --recursive "${ARTIFACT_REF}"
-
-      - name: Sign referrer artifacts (SBOMs, attestations)
-        shell: bash
-        env:
-          ARTIFACT_REF: ${{ needs.publish-catalog.outputs.artifact_ref }}
-        run: |
-          set -euo pipefail
-
-          PRIMARY_DIGEST="$(echo "${ARTIFACT_REF}" | grep -oE 'sha256:[a-f0-9]{64}')"
-          if ! TREE_OUTPUT="$(cosign tree --experimental-oci11 "${ARTIFACT_REF}" 2>&1)"; then
-            if ! TREE_OUTPUT="$(cosign tree "${ARTIFACT_REF}" 2>&1)"; then
-              echo "::error::cosign tree failed:"
-              echo "${TREE_OUTPUT}"
-              exit 1
-            fi
-          fi
-
-          # Extract signable manifest references ONLY from top-level cosign tree
-          # headers (column-0 lines), ignoring indented layer blob digests printed
-          # by printLayers and skipping signature attachments/bundles.
-          MANIFEST_DIGESTS=()
-
-          # 1. Legacy SBOM and attestation tags: resolve each tag to its manifest digest.
-          while IFS= read -r TAG_REF; do
-            [[ -z "${TAG_REF}" ]] && continue
-            DIGEST="$(crane digest "${TAG_REF}")"
-            if [[ "${DIGEST}" =~ ^sha256:[a-f0-9]{64}$ && "${DIGEST}" != "${PRIMARY_DIGEST}" ]]; then
-              MANIFEST_DIGESTS+=("${DIGEST}")
-            fi
-          done < <(echo "${TREE_OUTPUT}" \
-            | awk '/^[└├]──.*(SBOMs|Attestations) for an image tag: /{sub(/^.*for an image tag: /, ""); print}')
-
-          # 2. OCI 1.1 referrer manifests: header already contains <repo>@sha256:<digest>.
-          while IFS= read -r DIGEST; do
-            [[ -z "${DIGEST}" ]] && continue
-            if [[ "${DIGEST}" != "${PRIMARY_DIGEST}" ]]; then
-              MANIFEST_DIGESTS+=("${DIGEST}")
-            fi
-          done < <(echo "${TREE_OUTPUT}" \
-            | awk '/^[└├]──.*artifacts via OCI referrer: / && tolower($0) !~ /(cosign|sigstore|signature)/{print}' \
-            | grep -oE 'sha256:[a-f0-9]{64}' || true)
-
-          if [[ "${#MANIFEST_DIGESTS[@]}" -eq 0 ]]; then
-            echo "No referrer artifacts found -- skipping."
-            exit 0
-          fi
-
-          REGISTRY="${ARTIFACT_REF%@*}"
-          while IFS= read -r DIGEST; do
-            [[ -z "${DIGEST}" ]] && continue
-            REFERRER_REF="${REGISTRY}@${DIGEST}"
-            echo "Signing referrer manifest: ${REFERRER_REF}"
-            cosign sign --yes "${REFERRER_REF}"
-          done < <(printf '%s\n' "${MANIFEST_DIGESTS[@]}" | sort -u)
-
-      - name: Verify OCI signature (dual-claim)
-        shell: bash
-        env:
-          ARTIFACT_REF: ${{ needs.publish-catalog.outputs.artifact_ref }}
-          GITHUB_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-
-          TAG="${GITHUB_REF#refs/tags/}"
-          cosign verify \
-            --certificate-identity-regexp "^https://github\.com/oakwood-commons/\.github/\.github/workflows/plugin-release\.yml@refs/tags/v1(\.[0-9]+\.[0-9]+)?$" \
-            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-            --certificate-github-workflow-repository "${GITHUB_REPO}" \
-            --certificate-github-workflow-ref "refs/tags/${TAG}" \
-            "${ARTIFACT_REF}"

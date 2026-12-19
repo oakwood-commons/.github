@@ -114,6 +114,9 @@ jobs:
         with:
           cosign-release: 'v2.6.3'
 
+      - name: Install crane
+        uses: imjasonh/setup-crane@feee3b6bb0d4c68370f256a4502498c9227e5c6b # v0.7
+
       - name: Generate CI GoReleaser config
         # Write the merged config and release notes files under RUNNER_TEMP so the
         # repository checkout stays clean for GoReleaser's git-dirty check.
@@ -142,11 +145,6 @@ jobs:
           OCI_IMAGE="${OCI_PREFIX}/${KIND_SEGMENT}/${PLUGIN_NAME}"
 
           CHECKSUM_NAME="$(yq -r '.checksum.name_template // "checksums.txt"' .goreleaser.yaml)"
-          if [[ "${CHECKSUM_NAME}" == *"{{"* ]]; then
-            CHECKSUM_DISPLAY="checksums.txt"
-          else
-            CHECKSUM_DISPLAY="${CHECKSUM_NAME}"
-          fi
 
           cat <<EOF > "${RUNNER_TEMP}/goreleaser-overlay.yaml"
           release:
@@ -240,14 +238,14 @@ jobs:
           **Verify release checksums**
           \`\`\`bash
           cosign verify-blob \\
-            --bundle ${CHECKSUM_DISPLAY}.sigstore.json \\
+            --bundle ${CHECKSUM_NAME}.sigstore.json \\
             --certificate-identity-regexp "^https://github\\.com/oakwood-commons/\\.github/\\.github/workflows/plugin-release\\.yml@refs/tags/v1(\\.[0-9]+\\.[0-9]+)?$" \\
             --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \\
             --certificate-github-workflow-repository "${GITHUB_REPO}" \\
             --certificate-github-workflow-ref "refs/tags/${TAG}" \\
-            ${CHECKSUM_DISPLAY}
+            ${CHECKSUM_NAME}
 
-          sha256sum --ignore-missing -c ${CHECKSUM_DISPLAY}
+          sha256sum --ignore-missing -c ${CHECKSUM_NAME}
           \`\`\`
 
           **Verify OCI catalog artifact**
@@ -266,7 +264,7 @@ jobs:
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           version: '~> v2'
-          args: release --clean -f "${{ runner.temp }}/.goreleaser.ci.yaml" --release-header "${{ runner.temp }}/release-header.md" --release-footer "${{ runner.temp }}/release-footer.md"
+          args: release --clean -f "${{ runner.temp }}/.goreleaser.ci.yaml" --release-header "${{ runner.temp }}/release-header.md" --release-footer-tmpl "${{ runner.temp }}/release-footer.md"
         env:
           GITHUB_TOKEN: ${{ github.token }}
 
@@ -588,6 +586,9 @@ jobs:
         with:
           cosign-release: 'v2.6.3'
 
+      - name: Install crane
+        uses: imjasonh/setup-crane@feee3b6bb0d4c68370f256a4502498c9227e5c6b # v0.7
+
       - name: Extract registry host
         id: meta
         shell: bash
@@ -623,21 +624,40 @@ jobs:
           set -euo pipefail
 
           PRIMARY_DIGEST="$(echo "${ARTIFACT_REF}" | grep -oE 'sha256:[a-f0-9]{64}')"
-          if ! TREE_OUTPUT="$(cosign tree "${ARTIFACT_REF}" 2>&1)"; then
-            echo "::error::cosign tree failed:"
-            echo "${TREE_OUTPUT}"
-            exit 1
+          if ! TREE_OUTPUT="$(cosign tree --experimental-oci11 "${ARTIFACT_REF}" 2>&1)"; then
+            if ! TREE_OUTPUT="$(cosign tree "${ARTIFACT_REF}" 2>&1)"; then
+              echo "::error::cosign tree failed:"
+              echo "${TREE_OUTPUT}"
+              exit 1
+            fi
           fi
 
-          # Extract all non-signature referrer digests (SBOMs, attestations, etc.).
-          # Skip lines between a "Signatures" section header and the next section header.
-          REFERRERS="$(echo "${TREE_OUTPUT}" \
-            | awk '/^[└├]──.*Signatures/{skip=1; next} /^[└├]──/{skip=0} !skip && /sha256:[a-f0-9]{64}/{print}' \
-            | grep -oE 'sha256:[a-f0-9]{64}' || true)"
+          # Extract signable manifest references ONLY from top-level cosign tree
+          # headers (column-0 lines), ignoring indented layer blob digests printed
+          # by printLayers and skipping signature attachments/bundles.
+          MANIFEST_DIGESTS=()
 
-          REFERRERS="$(echo "${REFERRERS}" | sort -u | grep -v "^${PRIMARY_DIGEST}$" || true)"
+          # 1. Legacy SBOM and attestation tags: resolve each tag to its manifest digest.
+          while IFS= read -r TAG_REF; do
+            [[ -z "${TAG_REF}" ]] && continue
+            DIGEST="$(crane digest "${TAG_REF}")"
+            if [[ "${DIGEST}" =~ ^sha256:[a-f0-9]{64}$ && "${DIGEST}" != "${PRIMARY_DIGEST}" ]]; then
+              MANIFEST_DIGESTS+=("${DIGEST}")
+            fi
+          done < <(echo "${TREE_OUTPUT}" \
+            | awk '/^[└├]──.*(SBOMs|Attestations) for an image tag: /{sub(/^.*for an image tag: /, ""); print}')
 
-          if [[ -z "${REFERRERS}" ]]; then
+          # 2. OCI 1.1 referrer manifests: header already contains <repo>@sha256:<digest>.
+          while IFS= read -r DIGEST; do
+            [[ -z "${DIGEST}" ]] && continue
+            if [[ "${DIGEST}" != "${PRIMARY_DIGEST}" ]]; then
+              MANIFEST_DIGESTS+=("${DIGEST}")
+            fi
+          done < <(echo "${TREE_OUTPUT}" \
+            | awk '/^[└├]──.*artifacts via OCI referrer: / && tolower($0) !~ /(cosign|sigstore|signature)/{print}' \
+            | grep -oE 'sha256:[a-f0-9]{64}' || true)
+
+          if [[ "${#MANIFEST_DIGESTS[@]}" -eq 0 ]]; then
             echo "No referrer artifacts found -- skipping."
             exit 0
           fi
@@ -646,9 +666,9 @@ jobs:
           while IFS= read -r DIGEST; do
             [[ -z "${DIGEST}" ]] && continue
             REFERRER_REF="${REGISTRY}@${DIGEST}"
-            echo "Signing referrer: ${REFERRER_REF}"
+            echo "Signing referrer manifest: ${REFERRER_REF}"
             cosign sign --yes "${REFERRER_REF}"
-          done <<< "${REFERRERS}"
+          done < <(printf '%s\n' "${MANIFEST_DIGESTS[@]}" | sort -u)
 
       - name: Verify OCI signature (dual-claim)
         shell: bash

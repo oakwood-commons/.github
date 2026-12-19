@@ -46,8 +46,9 @@ jobs:
 
 1. **Verify (`contents: read`)**: Validates workflow inputs and semver tag ref (`refs/tags/vX.Y.Z[-prerelease]`), then runs `go test -race -count=1 ./...`.
 2. **Build & Release (`contents: write`, `id-token: write`)**: Merges the caller repository's `.goreleaser.yaml` into a CI overlay under `RUNNER_TEMP` (adding `release.prerelease: auto`, archive SBOMs via Syft, keyless Cosign checksum signing to `*.sigstore.json`, grouped changelog defaults, and collapsible Quick Install / Verify release notes), publishes the GitHub Release, runs a dual-claim `cosign verify-blob` self-check, and uploads all 6 verified binaries as a short-lived workflow artifact.
-3. **Publish Catalog Artifact (`contents: read`, `packages: write`)**: Downloads and verifies all 6 compiled binaries, authenticates to the OCI registry using `github.token`, builds and pushes the multi-platform OCI plugin artifact with `scafctl`, resolves its immutable `sha256` digest via `crane`, and refreshes `catalog-index` (non-prerelease versions only, with retry backoff).
-4. **Sign OCI Artifact (`packages: write`, `id-token: write`)**: Signs the immutable OCI digest and any non-signature referrers using keyless Cosign (v2.6.x, matching `scafctl`'s verifier) and runs a dual-claim `cosign verify` check.
+3. **Publish Catalog Artifact (`contents: read`, `packages: write`)**: Downloads and verifies all 6 compiled binaries, authenticates to the OCI registry using `github.token`, builds and pushes the multi-platform OCI plugin artifact with `scafctl`, and resolves its immutable `sha256` digest via `crane`.
+4. **Sign OCI Artifact (`id-token: write`, `packages: write`)**: Calls `oakwood-commons/scafctl/.github/workflows/sign-plugin.yml@sign-plugin/v1` to sign the immutable OCI digest and any non-signature referrers using keyless Cosign (v2.6.x) and verify the signature against `scafctl`'s trusted signing identity.
+5. **Refresh Catalog Index (`contents: read`, `packages: write`)**: Runs after `publish-catalog` and `sign-catalog` succeed (skipped on prerelease tags) so an index refresh failure can never leave a published artifact unsigned; authenticates with `github.token` and refreshes `catalog-index` with retry backoff.
 
 #### One-Time GHCR Permissions Prerequisite
 
@@ -57,11 +58,11 @@ jobs:
 2. The organization catalog index package:
    `https://github.com/orgs/oakwood-commons/packages/container/package/catalog-index/settings`
 
-If the `catalog-index` grant is missing, the `Refresh catalog index` step fails fast with an explicit 403 error pointing to that settings URL.
+If the `catalog-index` grant is missing, the `Refresh Catalog Index` job fails fast with an explicit 403 error pointing to that settings URL (after the plugin OCI artifact has already been signed).
 
 #### Dual-Claim Cosign Verification
 
-Because `plugin-release.yml@v1` is a public reusable workflow, verifying only `--certificate-identity-regexp` proves *which workflow* ran, not *which plugin repository* called it. Always bind BOTH `--certificate-identity-regexp` AND `--certificate-github-workflow-repository` (plus `--certificate-github-workflow-ref` for a specific tag):
+Because `plugin-release.yml@v1` (checksums) and `sign-plugin.yml@sign-plugin/v1` (OCI artifacts) are public reusable workflows, verifying only `--certificate-identity-regexp` proves *which workflow* ran, not *which plugin repository* called it. Always bind BOTH `--certificate-identity-regexp` AND `--certificate-github-workflow-repository` (plus `--certificate-github-workflow-ref` for a specific tag):
 
 ```bash
 # Verify GitHub Release checksums
@@ -77,7 +78,7 @@ sha256sum --ignore-missing -c checksums.txt
 
 # Verify OCI catalog artifact
 cosign verify \
-  --certificate-identity-regexp "^https://github\.com/oakwood-commons/\.github/\.github/workflows/plugin-release\.yml@refs/tags/v1(\.[0-9]+\.[0-9]+)?$" \
+  --certificate-identity-regexp "^https://github\.com/oakwood-commons/scafctl/\.github/workflows/sign-plugin\.yml@refs/tags/sign-plugin/v[0-9]+$" \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
   --certificate-github-workflow-repository "oakwood-commons/scafctl-plugin-sleep" \
   --certificate-github-workflow-ref "refs/tags/v0.5.0" \

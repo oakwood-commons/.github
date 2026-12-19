@@ -1,0 +1,667 @@
+name: Release scafctl Plugin
+
+on:
+  workflow_call:
+    inputs:
+      plugin_name:
+        description: 'Plugin artifact name in the catalog (e.g., sleep, openshift)'
+        required: true
+        type: string
+      plugin_kind:
+        description: 'Plugin kind: provider or auth-handler'
+        required: true
+        type: string
+      catalog_registry:
+        description: 'OCI catalog registry URL'
+        required: false
+        type: string
+        default: 'oci://ghcr.io/oakwood-commons'
+      scafctl_version:
+        description: 'scafctl release tag to install (e.g., v0.50.1) or latest'
+        required: false
+        type: string
+        default: 'latest'
+
+permissions: {}
+
+jobs:
+  verify:
+    name: Verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Validate workflow inputs and release tag
+        shell: bash
+        env:
+          PLUGIN_NAME: ${{ inputs.plugin_name }}
+          PLUGIN_KIND: ${{ inputs.plugin_kind }}
+          CATALOG_REGISTRY: ${{ inputs.catalog_registry }}
+          SCAFCTL_VERSION: ${{ inputs.scafctl_version }}
+        run: |
+          set -euo pipefail
+
+          if [[ "${PLUGIN_KIND}" != "provider" && "${PLUGIN_KIND}" != "auth-handler" ]]; then
+            echo "::error::Invalid plugin_kind '${PLUGIN_KIND}': must be 'provider' or 'auth-handler'."
+            exit 1
+          fi
+
+          if [[ ! "${PLUGIN_NAME}" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+            echo "::error::Invalid plugin_name '${PLUGIN_NAME}': must match ^[a-z0-9][a-z0-9-]*$."
+            exit 1
+          fi
+
+          if [[ ! "${GITHUB_REF}" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid GITHUB_REF '${GITHUB_REF}': must match ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$."
+            exit 1
+          fi
+
+          if [[ ! "${CATALOG_REGISTRY}" =~ ^oci://[a-zA-Z0-9._-]+(/[a-zA-Z0-9._-]+)*$ ]]; then
+            echo "::error::Invalid catalog_registry '${CATALOG_REGISTRY}': must be an oci:// registry path without trailing slash."
+            exit 1
+          fi
+
+          if [[ "${SCAFCTL_VERSION}" != "latest" && ! "${SCAFCTL_VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid scafctl_version '${SCAFCTL_VERSION}': must be 'latest' or a vX.Y.Z tag."
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        # Disable Actions cache in the privileged release job to prevent cache poisoning.
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Run tests
+        shell: bash
+        run: go test -race -count=1 ./...
+
+  goreleaser:
+    name: Build & Release
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Go
+        # Disable Actions cache in the privileged release job to prevent cache poisoning.
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Install Syft
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+
+      - name: Install Cosign
+        # Pin cosign v2.6.x to match scafctl's cosign/v2 signature verifier.
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: 'v2.6.3'
+
+      - name: Generate CI GoReleaser config
+        # Write the merged config and release notes files under RUNNER_TEMP so the
+        # repository checkout stays clean for GoReleaser's git-dirty check.
+        shell: bash
+        env:
+          PLUGIN_NAME: ${{ inputs.plugin_name }}
+          PLUGIN_KIND: ${{ inputs.plugin_kind }}
+          CATALOG_REGISTRY: ${{ inputs.catalog_registry }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! -f .goreleaser.yaml ]]; then
+            echo "::error::Caller repository is missing .goreleaser.yaml."
+            exit 1
+          fi
+
+          TAG="${GITHUB_REF#refs/tags/}"
+          VERSION="${TAG#v}"
+          OCI_PREFIX="${CATALOG_REGISTRY#oci://}"
+          if [[ "${PLUGIN_KIND}" == "provider" ]]; then
+            KIND_SEGMENT="providers"
+          else
+            KIND_SEGMENT="auth-handlers"
+          fi
+          OCI_IMAGE="${OCI_PREFIX}/${KIND_SEGMENT}/${PLUGIN_NAME}"
+
+          CHECKSUM_NAME="$(yq -r '.checksum.name_template // "checksums.txt"' .goreleaser.yaml)"
+          if [[ "${CHECKSUM_NAME}" == *"{{"* ]]; then
+            CHECKSUM_DISPLAY="checksums.txt"
+          else
+            CHECKSUM_DISPLAY="${CHECKSUM_NAME}"
+          fi
+
+          cat <<EOF > "${RUNNER_TEMP}/goreleaser-overlay.yaml"
+          release:
+            prerelease: auto
+          sboms:
+            - artifacts: archive
+          signs:
+            - cmd: cosign
+              artifacts: checksum
+              output: true
+              signature: "\${artifact}.sigstore.json"
+              args:
+                - "sign-blob"
+                - "--yes"
+                - "--bundle=\${signature}"
+                - "\${artifact}"
+          EOF
+
+          # Layer scafctl-style grouped changelog unless the caller defines custom groups.
+          HAS_GROUPS="$(yq -r '(.changelog.groups // []) | length' .goreleaser.yaml)"
+          if [[ "${HAS_GROUPS}" == "0" ]]; then
+            cat <<'EOF' >> "${RUNNER_TEMP}/goreleaser-overlay.yaml"
+          changelog:
+            disable: false
+            use: github
+            sort: asc
+            abbrev: -1
+            format: '{{- $parts := split .Message ":" -}}{{- $head := index $parts 0 -}}{{- if and (gt (len $parts) 1) (not (contains $head " ")) -}}{{- $body := trim (trimprefix .Message (printf "%s:" $head)) -}}{{- if and (contains $head "(") (contains $head ")") -}}{{- $scope := index (split (index (split $head "(") 1) ")") 0 -}}**{{ $scope }}:** {{ $body }}{{- else -}}{{ $body }}{{- end -}}{{- else -}}{{ .Message }}{{- end -}}{{- if .Logins }} ({{ .Logins | englishJoin }}){{- end -}}'
+            groups:
+              - title: "Breaking Changes"
+                regexp: '^[a-zA-Z]+(\([^)]+\))?!:.+$'
+                order: 0
+              - title: "Features"
+                regexp: '^feat(\([^)]+\))?:.+$'
+                order: 1
+              - title: "Bug Fixes"
+                regexp: '^fix(\([^)]+\))?:.+$'
+                order: 2
+              - title: "Performance"
+                regexp: '^perf(\([^)]+\))?:.+$'
+                order: 3
+              - title: "Refactor"
+                regexp: '^refactor(\([^)]+\))?:.+$'
+                order: 4
+              - title: "Documentation"
+                regexp: '^docs(\([^)]+\))?:.+$'
+                order: 5
+              - title: "Build & Dependencies"
+                regexp: '^build(\([^)]+\))?:.+$'
+                order: 6
+              - title: "Other"
+                order: 999
+            filters:
+              exclude:
+                - "^Merge "
+                - '^(chore|ci|style|test)(\([^)]+\))?:'
+          EOF
+          fi
+
+          yq eval-all '(select(fileIndex == 0) * select(fileIndex == 1)) | .checksum.name_template = (.checksum.name_template // "checksums.txt")' \
+            .goreleaser.yaml "${RUNNER_TEMP}/goreleaser-overlay.yaml" \
+            > "${RUNNER_TEMP}/.goreleaser.ci.yaml"
+
+          cat <<EOF > "${RUNNER_TEMP}/release-header.md"
+          <details>
+          <summary><strong>Quick Install (${TAG})</strong></summary>
+
+          **Install via \`scafctl\` catalog**
+          \`\`\`bash
+          scafctl plugins install ${PLUGIN_NAME}@${VERSION} --kind ${PLUGIN_KIND}
+          \`\`\`
+
+          **Pull directly from OCI catalog**
+          \`\`\`bash
+          scafctl catalog pull ${PLUGIN_KIND} ${PLUGIN_NAME}@${VERSION} --catalog ${CATALOG_REGISTRY}
+          \`\`\`
+
+          **Download release archives via GitHub CLI**
+          \`\`\`bash
+          gh release download ${TAG} --repo ${GITHUB_REPO}
+          \`\`\`
+          </details>
+          EOF
+
+          cat <<EOF > "${RUNNER_TEMP}/release-footer.md"
+          ---
+
+          <details>
+          <summary><strong>Verify Checksums &amp; Cosign Signature</strong></summary>
+
+          **Verify release checksums**
+          \`\`\`bash
+          cosign verify-blob \\
+            --bundle ${CHECKSUM_DISPLAY}.sigstore.json \\
+            --certificate-identity-regexp "^https://github\\.com/oakwood-commons/\\.github/\\.github/workflows/plugin-release\\.yml@refs/tags/v1(\\.[0-9]+\\.[0-9]+)?$" \\
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \\
+            --certificate-github-workflow-repository "${GITHUB_REPO}" \\
+            --certificate-github-workflow-ref "refs/tags/${TAG}" \\
+            ${CHECKSUM_DISPLAY}
+
+          sha256sum --ignore-missing -c ${CHECKSUM_DISPLAY}
+          \`\`\`
+
+          **Verify OCI catalog artifact**
+          \`\`\`bash
+          cosign verify \\
+            --certificate-identity-regexp "^https://github\\.com/oakwood-commons/\\.github/\\.github/workflows/plugin-release\\.yml@refs/tags/v1(\\.[0-9]+\\.[0-9]+)?$" \\
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \\
+            --certificate-github-workflow-repository "${GITHUB_REPO}" \\
+            --certificate-github-workflow-ref "refs/tags/${TAG}" \\
+            "${OCI_IMAGE}:${VERSION}"
+          \`\`\`
+          </details>
+          EOF
+
+      - name: Run GoReleaser
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          version: '~> v2'
+          args: release --clean -f "${{ runner.temp }}/.goreleaser.ci.yaml" --release-header "${{ runner.temp }}/release-header.md" --release-footer "${{ runner.temp }}/release-footer.md"
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+      - name: Verify checksum Cosign signature (dual-claim)
+        shell: bash
+        env:
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          TAG="${GITHUB_REF#refs/tags/}"
+          CHECKSUM_PATH=""
+          if [[ -f dist/artifacts.json ]]; then
+            CHECKSUM_PATH="$(jq -r '[.[] | select(.type == "Checksum") | .path][0] // empty' dist/artifacts.json)"
+          fi
+          if [[ -z "${CHECKSUM_PATH}" ]]; then
+            CHECKSUM_PATH="dist/checksums.txt"
+          fi
+          BUNDLE_PATH="${CHECKSUM_PATH}.sigstore.json"
+
+          if [[ ! -s "${CHECKSUM_PATH}" ]]; then
+            echo "::error::Missing or empty checksum file: ${CHECKSUM_PATH}"
+            exit 1
+          fi
+          if [[ ! -s "${BUNDLE_PATH}" ]]; then
+            echo "::error::Missing or empty Cosign bundle: ${BUNDLE_PATH}"
+            exit 1
+          fi
+
+          cosign verify-blob \
+            --bundle "${BUNDLE_PATH}" \
+            --certificate-identity-regexp "^https://github\.com/oakwood-commons/\.github/\.github/workflows/plugin-release\.yml@refs/tags/v1(\.[0-9]+\.[0-9]+)?$" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            --certificate-github-workflow-repository "${GITHUB_REPO}" \
+            --certificate-github-workflow-ref "refs/tags/${TAG}" \
+            "${CHECKSUM_PATH}"
+
+      - name: Collect and verify compiled plugin binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ ! -f dist/artifacts.json ]]; then
+            echo "::error::dist/artifacts.json was not generated by GoReleaser."
+            exit 1
+          fi
+
+          OUT_DIR="${RUNNER_TEMP}/plugin-binaries"
+          rm -rf "${OUT_DIR}"
+          mkdir -p "${OUT_DIR}"
+
+          PLATFORMS=(
+            "linux/amd64"
+            "linux/arm64"
+            "darwin/amd64"
+            "darwin/arm64"
+            "windows/amd64"
+            "windows/arm64"
+          )
+
+          for platform in "${PLATFORMS[@]}"; do
+            os="${platform%/*}"
+            arch="${platform#*/}"
+            ext=""
+            if [[ "${os}" == "windows" ]]; then
+              ext=".exe"
+            fi
+
+            mapfile -t matches < <(jq -r --arg os "${os}" --arg arch "${arch}" \
+              '.[] | select(.type == "Binary" and .goos == $os and .goarch == $arch) | .path' \
+              dist/artifacts.json)
+
+            if [[ "${#matches[@]}" -ne 1 ]]; then
+              echo "::error::Expected exactly 1 binary for ${platform} in dist/artifacts.json, found ${#matches[@]}."
+              exit 1
+            fi
+
+            src="${matches[0]}"
+            if [[ ! -f "${src}" || ! -s "${src}" ]]; then
+              echo "::error::Binary for ${platform} is missing or empty: ${src}"
+              exit 1
+            fi
+
+            dst="${OUT_DIR}/plugin-${os}-${arch}${ext}"
+            cp "${src}" "${dst}"
+            if [[ ! -s "${dst}" ]]; then
+              echo "::error::Failed to copy binary for ${platform} to ${dst}"
+              exit 1
+            fi
+            echo "Staged ${platform} -> ${dst} ($(wc -c < "${dst}") bytes)"
+          done
+
+      - name: Upload compiled binaries artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: plugin-binaries
+          path: ${{ runner.temp }}/plugin-binaries
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-catalog:
+    name: Publish Catalog Artifact
+    needs: goreleaser
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      artifact_ref: ${{ steps.push.outputs.artifact_ref }}
+    steps:
+      - name: Download compiled binaries artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plugin-binaries
+          path: ${{ runner.temp }}/plugin-binaries
+
+      - name: Verify downloaded plugin binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          BIN_DIR="${RUNNER_TEMP}/plugin-binaries"
+          EXPECTED=(
+            "plugin-linux-amd64"
+            "plugin-linux-arm64"
+            "plugin-darwin-amd64"
+            "plugin-darwin-arm64"
+            "plugin-windows-amd64.exe"
+            "plugin-windows-arm64.exe"
+          )
+
+          for file in "${EXPECTED[@]}"; do
+            path="${BIN_DIR}/${file}"
+            if [[ ! -f "${path}" || ! -s "${path}" ]]; then
+              echo "::error::Missing or empty plugin binary after artifact download: ${path}"
+              exit 1
+            fi
+            if [[ "${file}" != *.exe ]]; then
+              chmod +x "${path}"
+            fi
+          done
+
+      - name: Install scafctl
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCAFCTL_VERSION: ${{ inputs.scafctl_version }}
+        run: |
+          set -euo pipefail
+
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "${TMP_DIR}"' EXIT
+
+          if [[ "${SCAFCTL_VERSION}" == "latest" ]]; then
+            gh release download \
+              --repo oakwood-commons/scafctl \
+              --pattern 'scafctl_*_Linux_x86_64.tar.gz' \
+              --pattern 'scafctl_*_SHA256SUMS' \
+              --dir "${TMP_DIR}"
+          else
+            gh release download "${SCAFCTL_VERSION}" \
+              --repo oakwood-commons/scafctl \
+              --pattern 'scafctl_*_Linux_x86_64.tar.gz' \
+              --pattern 'scafctl_*_SHA256SUMS' \
+              --dir "${TMP_DIR}"
+          fi
+
+          (
+            cd "${TMP_DIR}"
+            sha256sum --ignore-missing -c scafctl_*_SHA256SUMS
+          )
+
+          tar xzf "${TMP_DIR}"/scafctl_*_Linux_x86_64.tar.gz -C "${TMP_DIR}"
+          sudo install -m 0755 "${TMP_DIR}/scafctl" /usr/local/bin/scafctl
+          scafctl version
+
+      - name: Install crane
+        uses: imjasonh/setup-crane@feee3b6bb0d4c68370f256a4502498c9227e5c6b # v0.7
+
+      - name: Resolve OCI registry coordinates
+        id: meta
+        shell: bash
+        env:
+          CATALOG_REGISTRY: ${{ inputs.catalog_registry }}
+          PLUGIN_KIND: ${{ inputs.plugin_kind }}
+          PLUGIN_NAME: ${{ inputs.plugin_name }}
+        run: |
+          set -euo pipefail
+
+          OCI_PREFIX="${CATALOG_REGISTRY#oci://}"
+          REGISTRY_HOST="${OCI_PREFIX%%/*}"
+          if [[ "${PLUGIN_KIND}" == "provider" ]]; then
+            KIND_SEGMENT="providers"
+          else
+            KIND_SEGMENT="auth-handlers"
+          fi
+          IMAGE_REPO="${OCI_PREFIX}/${KIND_SEGMENT}/${PLUGIN_NAME}"
+
+          {
+            echo "registry_host=${REGISTRY_HOST}"
+            echo "image_repo=${IMAGE_REPO}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Log in to OCI registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ steps.meta.outputs.registry_host }}
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Verify Docker config authentication
+        # scafctl reads OCI credentials from ~/.docker/config.json.
+        shell: bash
+        env:
+          REGISTRY_HOST: ${{ steps.meta.outputs.registry_host }}
+        run: |
+          set -euo pipefail
+
+          if ! jq -e --arg host "${REGISTRY_HOST}" \
+            '.auths[$host].auth | type == "string" and length > 0' \
+            "${HOME}/.docker/config.json" >/dev/null 2>&1; then
+            echo "::error::Expected ${REGISTRY_HOST} credentials in ${HOME}/.docker/config.json after docker/login-action."
+            exit 1
+          fi
+
+      - name: Build and push catalog artifact
+        id: push
+        shell: bash
+        env:
+          PLUGIN_NAME: ${{ inputs.plugin_name }}
+          PLUGIN_KIND: ${{ inputs.plugin_kind }}
+          CATALOG_REGISTRY: ${{ inputs.catalog_registry }}
+          IMAGE_REPO: ${{ steps.meta.outputs.image_repo }}
+        run: |
+          set -euo pipefail
+
+          VERSION="${GITHUB_REF#refs/tags/v}"
+          BIN_DIR="${RUNNER_TEMP}/plugin-binaries"
+
+          scafctl build plugin \
+            --force \
+            --name "${PLUGIN_NAME}" \
+            --kind "${PLUGIN_KIND}" \
+            --version "${VERSION}" \
+            --platform "linux/amd64=${BIN_DIR}/plugin-linux-amd64" \
+            --platform "linux/arm64=${BIN_DIR}/plugin-linux-arm64" \
+            --platform "darwin/amd64=${BIN_DIR}/plugin-darwin-amd64" \
+            --platform "darwin/arm64=${BIN_DIR}/plugin-darwin-arm64" \
+            --platform "windows/amd64=${BIN_DIR}/plugin-windows-amd64.exe" \
+            --platform "windows/arm64=${BIN_DIR}/plugin-windows-arm64.exe"
+
+          scafctl catalog push "${PLUGIN_KIND}" \
+            "${PLUGIN_NAME}@${VERSION}" \
+            --catalog "${CATALOG_REGISTRY}" \
+            --force
+
+          DIGEST="$(crane digest "${IMAGE_REPO}:${VERSION}")"
+          if [[ ! "${DIGEST}" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::Unexpected digest from crane for ${IMAGE_REPO}:${VERSION}: ${DIGEST}"
+            exit 1
+          fi
+
+          ARTIFACT_REF="${IMAGE_REPO}@${DIGEST}"
+          echo "Published ${ARTIFACT_REF}"
+          echo "artifact_ref=${ARTIFACT_REF}" >> "${GITHUB_OUTPUT}"
+
+      - name: Refresh catalog index
+        shell: bash
+        env:
+          CATALOG_REGISTRY: ${{ inputs.catalog_registry }}
+        run: |
+          set -euo pipefail
+
+          VERSION="${GITHUB_REF#refs/tags/v}"
+          if [[ "${VERSION}" == *-* ]]; then
+            echo "Skipping catalog index refresh for prerelease version ${VERSION}."
+            exit 0
+          fi
+
+          delays=(2 6 14)
+          attempt=0
+          while true; do
+            attempt=$((attempt + 1))
+            if OUTPUT="$(scafctl catalog index push --catalog "${CATALOG_REGISTRY}" 2>&1)"; then
+              echo "${OUTPUT}"
+              break
+            fi
+
+            echo "${OUTPUT}" >&2
+            if echo "${OUTPUT}" | grep -qiE '(403|forbidden|denied|unauthorized)'; then
+              echo "::error::Permission denied pushing catalog-index (HTTP 403). Grant this repository Write access under Manage Actions access: https://github.com/orgs/oakwood-commons/packages/container/package/catalog-index/settings"
+              exit 1
+            fi
+
+            if [[ "${attempt}" -gt "${#delays[@]}" ]]; then
+              echo "::error::Failed to push catalog index after ${attempt} attempts."
+              exit 1
+            fi
+
+            delay="${delays[$((attempt - 1))]}"
+            echo "::warning::catalog index push attempt ${attempt} failed; retrying in ${delay}s..."
+            sleep "${delay}"
+          done
+
+  sign-catalog:
+    name: Sign OCI Artifact
+    needs: publish-catalog
+    if: needs.publish-catalog.outputs.artifact_ref != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      packages: write
+      id-token: write
+    steps:
+      - name: Install Cosign
+        # Pin cosign v2.6.x to match scafctl's cosign/v2 signature verifier.
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: 'v2.6.3'
+
+      - name: Extract registry host
+        id: meta
+        shell: bash
+        env:
+          CATALOG_REGISTRY: ${{ inputs.catalog_registry }}
+        run: |
+          set -euo pipefail
+
+          OCI_PREFIX="${CATALOG_REGISTRY#oci://}"
+          echo "registry_host=${OCI_PREFIX%%/*}" >> "${GITHUB_OUTPUT}"
+
+      - name: Log in to OCI registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ steps.meta.outputs.registry_host }}
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Sign artifact with cosign (keyless)
+        shell: bash
+        env:
+          ARTIFACT_REF: ${{ needs.publish-catalog.outputs.artifact_ref }}
+        run: |
+          set -euo pipefail
+
+          cosign sign --yes --recursive "${ARTIFACT_REF}"
+
+      - name: Sign referrer artifacts (SBOMs, attestations)
+        shell: bash
+        env:
+          ARTIFACT_REF: ${{ needs.publish-catalog.outputs.artifact_ref }}
+        run: |
+          set -euo pipefail
+
+          PRIMARY_DIGEST="$(echo "${ARTIFACT_REF}" | grep -oE 'sha256:[a-f0-9]{64}')"
+          if ! TREE_OUTPUT="$(cosign tree "${ARTIFACT_REF}" 2>&1)"; then
+            echo "::error::cosign tree failed:"
+            echo "${TREE_OUTPUT}"
+            exit 1
+          fi
+
+          # Extract all non-signature referrer digests (SBOMs, attestations, etc.).
+          # Skip lines between a "Signatures" section header and the next section header.
+          REFERRERS="$(echo "${TREE_OUTPUT}" \
+            | awk '/^[└├]──.*Signatures/{skip=1; next} /^[└├]──/{skip=0} !skip && /sha256:[a-f0-9]{64}/{print}' \
+            | grep -oE 'sha256:[a-f0-9]{64}' || true)"
+
+          REFERRERS="$(echo "${REFERRERS}" | sort -u | grep -v "^${PRIMARY_DIGEST}$" || true)"
+
+          if [[ -z "${REFERRERS}" ]]; then
+            echo "No referrer artifacts found -- skipping."
+            exit 0
+          fi
+
+          REGISTRY="${ARTIFACT_REF%@*}"
+          while IFS= read -r DIGEST; do
+            [[ -z "${DIGEST}" ]] && continue
+            REFERRER_REF="${REGISTRY}@${DIGEST}"
+            echo "Signing referrer: ${REFERRER_REF}"
+            cosign sign --yes "${REFERRER_REF}"
+          done <<< "${REFERRERS}"
+
+      - name: Verify OCI signature (dual-claim)
+        shell: bash
+        env:
+          ARTIFACT_REF: ${{ needs.publish-catalog.outputs.artifact_ref }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          TAG="${GITHUB_REF#refs/tags/}"
+          cosign verify \
+            --certificate-identity-regexp "^https://github\.com/oakwood-commons/\.github/\.github/workflows/plugin-release\.yml@refs/tags/v1(\.[0-9]+\.[0-9]+)?$" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            --certificate-github-workflow-repository "${GITHUB_REPO}" \
+            --certificate-github-workflow-ref "refs/tags/${TAG}" \
+            "${ARTIFACT_REF}"

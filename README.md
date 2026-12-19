@@ -84,7 +84,67 @@ cosign verify \
   "ghcr.io/oakwood-commons/providers/sleep:0.5.0"
 ```
 
-#### Releasing and Updating the `@v1` Tag
+### `go-ci.yml@v1`
+
+Runs standardized Go CI checks (`DCO`, `Lint`, `Test`, and optional `scafctl` plugin `Validate`) for Oakwood Commons Go repositories and `scafctl` plugins.
+
+#### Caller Example
+
+Add `.github/workflows/ci.yaml` in a plugin repository (omit `paths-ignore` so docs-only PRs never hang on required status checks):
+
+```yaml
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  ci:
+    name: CI
+    uses: oakwood-commons/.github/.github/workflows/go-ci.yml@v1
+    permissions:
+      contents: read
+    with:
+      plugin_name: sleep
+      plugin_kind: provider
+```
+
+For standard (non-plugin) Go repositories, omit `plugin_name` and `plugin_kind` so only `CI / DCO`, `CI / Lint`, and `CI / Test` run. Callers uploading coverage to Codecov on `push` can optionally pass `secrets: { CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }} }`.
+
+#### Inputs
+
+| Input | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `plugin_name` | `string` | No | `""` | Catalog plugin name (matching `^[a-z0-9][a-z0-9-]*$`). When non-empty, enables the `Validate` job. |
+| `plugin_kind` | `string` | No | `provider` | Plugin kind: `provider` or `auth-handler`. |
+| `binary_name` | `string` | No | `""` | Binary name under `./cmd/<binary_name>/` (defaults to the caller repository name). |
+| `golangci_lint_version` | `string` | No | `v2.15.0` | `golangci-lint` version passed to `golangci-lint-action`. |
+| `cross_compile` | `boolean` | No | `true` | Verify `CGO_ENABLED=0` cross-compilation for `windows/amd64`, `darwin/arm64`, and `linux/arm64`. |
+| `run_govulncheck` | `boolean` | No | `true` | Run `govulncheck` against `./...`. |
+| `codecov` | `boolean` | No | `true` | Upload `coverage.out` to Codecov on `push` events (`fail_ci_if_error: false`). |
+| `scafctl_version` | `string` | No | `latest` | `scafctl` release tag to install (`vX.Y.Z`) or `latest` (used by `Validate`). |
+
+#### Emitted Status Checks
+
+When invoked from a caller job named `CI` (`name: CI`), GitHub emits these parallel check names for branch protection rulesets:
+
+- `CI / DCO` (`pull_request` only): Verifies every non-merge commit in the PR carries a `Signed-off-by:` trailer.
+- `CI / Lint`: Runs `gofmt -s -l .`, `golangci-lint`, `go mod tidy` cleanliness check, and `goreleaser check` (when `.goreleaser.yaml` or `.goreleaser.yml` exists).
+- `CI / Test`: Runs `go build ./...`, optional cross-OS compilation, `go test -race -shuffle=on -count=1` with atomic coverage, optional `govulncheck`, and optional Codecov upload on `push`.
+- `CI / Validate` (only when `plugin_name` is set): Installs `scafctl`, caches `~/.cache/scafctl/plugins`, self-bootstraps the PR's compiled plugin binary into the local catalog (`99.0.0`), and validates `actions.yaml` (`scafctl validate` plus `format-check` if defined) and `examples/solution.yaml` (`scafctl validate`) when present.
+
+> **CodeQL:** Static security scanning for Go repositories is configured via GitHub CodeQL Default Setup (Go) rather than a custom workflow file.
+
+## Releasing and Updating the `@v1` Tag
 
 Callers pin the floating major tag `@v1`, while every release also gets an immutable semver tag (`v1.x.y`). After merging a change to `main` (and confirming `actionlint` and `zizmor` pass):
 

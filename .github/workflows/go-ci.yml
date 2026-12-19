@@ -1,0 +1,332 @@
+name: Go CI
+
+on:
+  workflow_call:
+    inputs:
+      plugin_name:
+        description: 'Plugin artifact name in the catalog (enables the Validate job when non-empty)'
+        required: false
+        type: string
+        default: ''
+      plugin_kind:
+        description: 'Plugin kind: provider or auth-handler'
+        required: false
+        type: string
+        default: 'provider'
+      binary_name:
+        description: 'Plugin binary name under ./cmd/<binary_name>/ (defaults to repository name)'
+        required: false
+        type: string
+        default: ''
+      golangci_lint_version:
+        description: 'golangci-lint version to run'
+        required: false
+        type: string
+        default: 'v2.15.0'
+      cross_compile:
+        description: 'Verify cross-OS compilation (windows/amd64, darwin/arm64, linux/arm64)'
+        required: false
+        type: boolean
+        default: true
+      run_govulncheck:
+        description: 'Run govulncheck vulnerability scan'
+        required: false
+        type: boolean
+        default: true
+      codecov:
+        description: 'Upload coverage report to Codecov on push events'
+        required: false
+        type: boolean
+        default: true
+      scafctl_version:
+        description: 'scafctl release tag to install (e.g., v0.50.1) or latest'
+        required: false
+        type: string
+        default: 'latest'
+    secrets:
+      CODECOV_TOKEN:
+        description: 'Optional Codecov upload token for push coverage uploads'
+        required: false
+
+permissions: {}
+
+jobs:
+  dco:
+    name: DCO
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify Signed-off-by trailers
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "${BASE_SHA}" =~ ^[0-9a-f]{40}$ || ! "${HEAD_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid pull request commit range '${BASE_SHA}..${HEAD_SHA}'."
+            exit 1
+          fi
+
+          COMMITS="$(git rev-list --no-merges "${BASE_SHA}..${HEAD_SHA}")"
+
+          missing=0
+          while IFS= read -r sha; do
+            [[ -z "${sha}" ]] && continue
+            if ! git show -s --format='%(trailers:key=Signed-off-by,valueonly)' "${sha}" | grep -q '[^[:space:]]'; then
+              echo "::error::Missing Signed-off-by trailer in commit ${sha}"
+              missing=1
+            fi
+          done <<< "${COMMITS}"
+
+          exit "${missing}"
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # goreleaser-action runs 'args: check' only in this read-only lint job
+      # and never publishes artifacts, so Go module caching is safe here.
+      - name: Set up Go # zizmor: ignore[cache-poisoning]
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Check gofmt
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          UNFORMATTED="$(gofmt -s -l .)"
+          if [[ -n "${UNFORMATTED}" ]]; then
+            echo "::error::The following files are not formatted with 'gofmt -s':"
+            echo "${UNFORMATTED}"
+            exit 1
+          fi
+
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
+        with:
+          version: ${{ inputs.golangci_lint_version }}
+
+      - name: Check go mod tidy
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          go mod tidy
+          git diff --exit-code go.mod go.sum
+
+      - name: Check GoReleaser config
+        if: hashFiles('.goreleaser.yaml', '.goreleaser.yml') != ''
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          version: '~> v2'
+          args: check
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # goreleaser-action runs 'args: check' only in this read-only lint job
+      # and never publishes artifacts, so Go module caching is safe here.
+      - name: Set up Go # zizmor: ignore[cache-poisoning]
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build
+        shell: bash
+        run: go build ./...
+
+      - name: Cross-OS compile check
+        if: inputs.cross_compile
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for target in windows/amd64 darwin/arm64 linux/arm64; do
+            echo "Cross-compiling for ${target}..."
+            GOOS="${target%/*}" GOARCH="${target#*/}" CGO_ENABLED=0 go build ./...
+          done
+
+      - name: Run tests
+        shell: bash
+        run: go test -race -shuffle=on -count=1 -coverprofile=coverage.out -covermode=atomic ./...
+
+      - name: Run govulncheck
+        if: inputs.run_govulncheck
+        shell: bash
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+      - name: Upload coverage to Codecov
+        if: inputs.codecov && github.event_name == 'push'
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: coverage.out
+          fail_ci_if_error: false
+
+  validate:
+    name: Validate
+    if: inputs.plugin_name != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Validate workflow inputs
+        id: inputs
+        shell: bash
+        env:
+          PLUGIN_NAME: ${{ inputs.plugin_name }}
+          PLUGIN_KIND: ${{ inputs.plugin_kind }}
+          BINARY_NAME: ${{ inputs.binary_name }}
+          GITHUB_REPO: ${{ github.repository }}
+          SCAFCTL_VERSION: ${{ inputs.scafctl_version }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "${PLUGIN_NAME}" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+            echo "::error::Invalid plugin_name '${PLUGIN_NAME}': must match ^[a-z0-9][a-z0-9-]*$."
+            exit 1
+          fi
+
+          if [[ "${PLUGIN_KIND}" != "provider" && "${PLUGIN_KIND}" != "auth-handler" ]]; then
+            echo "::error::Invalid plugin_kind '${PLUGIN_KIND}': must be 'provider' or 'auth-handler'."
+            exit 1
+          fi
+
+          RESOLVED_BINARY_NAME="${BINARY_NAME:-${GITHUB_REPO#*/}}"
+          if [[ ! "${RESOLVED_BINARY_NAME}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "::error::Invalid binary_name '${RESOLVED_BINARY_NAME}': must match ^[A-Za-z0-9][A-Za-z0-9._-]*$."
+            exit 1
+          fi
+
+          if [[ "${SCAFCTL_VERSION}" != "latest" && ! "${SCAFCTL_VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid scafctl_version '${SCAFCTL_VERSION}': must be 'latest' or a vX.Y.Z tag."
+            exit 1
+          fi
+
+          echo "binary_name=${RESOLVED_BINARY_NAME}" >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # goreleaser-action runs 'args: check' only in this read-only lint job
+      # and never publishes artifacts, so Go module caching is safe here.
+      - name: Set up Go # zizmor: ignore[cache-poisoning]
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install scafctl
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCAFCTL_VERSION: ${{ inputs.scafctl_version }}
+        run: |
+          set -euo pipefail
+
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "${TMP_DIR}"' EXIT
+
+          if [[ "${SCAFCTL_VERSION}" == "latest" ]]; then
+            gh release download \
+              --repo oakwood-commons/scafctl \
+              --pattern 'scafctl_*_Linux_x86_64.tar.gz' \
+              --pattern 'scafctl_*_SHA256SUMS' \
+              --dir "${TMP_DIR}"
+          else
+            gh release download "${SCAFCTL_VERSION}" \
+              --repo oakwood-commons/scafctl \
+              --pattern 'scafctl_*_Linux_x86_64.tar.gz' \
+              --pattern 'scafctl_*_SHA256SUMS' \
+              --dir "${TMP_DIR}"
+          fi
+
+          (
+            cd "${TMP_DIR}"
+            sha256sum --ignore-missing -c scafctl_*_SHA256SUMS
+          )
+
+          tar xzf "${TMP_DIR}"/scafctl_*_Linux_x86_64.tar.gz -C "${TMP_DIR}"
+          sudo install -m 0755 "${TMP_DIR}/scafctl" /usr/local/bin/scafctl
+          scafctl version
+
+      - name: Cache scafctl plugins
+        if: hashFiles('actions.yaml', 'examples/solution.yaml') != ''
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/scafctl/plugins
+          key: ${{ runner.os }}-${{ runner.arch }}-scafctl-${{ hashFiles('actions.yaml', 'examples/solution.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-scafctl-
+
+      - name: Self-bootstrap PR plugin binary
+        shell: bash
+        env:
+          PLUGIN_NAME: ${{ inputs.plugin_name }}
+          PLUGIN_KIND: ${{ inputs.plugin_kind }}
+          BINARY_NAME: ${{ steps.inputs.outputs.binary_name }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p dist
+          CGO_ENABLED=0 go build -o "dist/${BINARY_NAME}" "./cmd/${BINARY_NAME}/"
+          scafctl build plugin \
+            --force \
+            --name "${PLUGIN_NAME}" \
+            --kind "${PLUGIN_KIND}" \
+            --version "99.0.0" \
+            --platform "linux/amd64=dist/${BINARY_NAME}"
+
+      - name: Validate actions.yaml
+        if: hashFiles('actions.yaml') != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          scafctl validate -f actions.yaml
+          if yq -e '.spec.workflow.actions | has("format-check")' actions.yaml >/dev/null 2>&1; then
+            scafctl run action format-check -f actions.yaml
+          fi
+
+      - name: Validate examples/solution.yaml
+        if: hashFiles('examples/solution.yaml') != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          scafctl validate -f examples/solution.yaml

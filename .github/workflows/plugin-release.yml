@@ -545,10 +545,60 @@ jobs:
     with:
       image-ref: ${{ needs.publish-catalog.outputs.artifact_ref }}
 
+  verify-catalog:
+    name: Verify OCI Signature
+    needs: [publish-catalog, sign-catalog]
+    if: needs.sign-catalog.result == 'success' && needs.publish-catalog.outputs.artifact_ref != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Install Cosign
+        # Pin cosign v2.6.x to match scafctl's cosign/v2 signature verifier.
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: 'v2.6.3'
+
+      - name: Extract registry host
+        id: meta
+        shell: bash
+        env:
+          CATALOG_REGISTRY: ${{ inputs.catalog_registry }}
+        run: |
+          set -euo pipefail
+
+          OCI_PREFIX="${CATALOG_REGISTRY#oci://}"
+          echo "registry_host=${OCI_PREFIX%%/*}" >> "${GITHUB_OUTPUT}"
+
+      - name: Log in to OCI registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ steps.meta.outputs.registry_host }}
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Verify OCI Cosign signature (dual-claim)
+        shell: bash
+        env:
+          GITHUB_REPO: ${{ github.repository }}
+          ARTIFACT_REF: ${{ needs.publish-catalog.outputs.artifact_ref }}
+        run: |
+          set -euo pipefail
+
+          TAG="${GITHUB_REF#refs/tags/}"
+          cosign verify \
+            --certificate-identity-regexp "^https://github\.com/oakwood-commons/scafctl/\.github/workflows/sign-plugin\.yml@refs/tags/sign-plugin/v[0-9]+$" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            --certificate-github-workflow-repository "${GITHUB_REPO}" \
+            --certificate-github-workflow-ref "refs/tags/${TAG}" \
+            "${ARTIFACT_REF}"
+
   refresh-index:
     name: Refresh Catalog Index
-    needs: [publish-catalog, sign-catalog]
-    if: needs.sign-catalog.result == 'success' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-')
+    needs: [publish-catalog, sign-catalog, verify-catalog]
+    if: needs.verify-catalog.result == 'success' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -635,6 +685,9 @@ jobs:
             attempt=$((attempt + 1))
             if OUTPUT="$(scafctl catalog index push --catalog "${CATALOG_REGISTRY}" 2>&1)"; then
               echo "${OUTPUT}"
+              if echo "${OUTPUT}" | grep -qiE '(fall(ing)? back|stale|enumerat|list.*(401|403|fail|error|warn))'; then
+                echo "::warning::scafctl catalog index push reported a possible package enumeration or fallback warning; verifying published catalog-index next."
+              fi
               break
             fi
 
@@ -651,5 +704,115 @@ jobs:
 
             delay="${delays[$((attempt - 1))]}"
             echo "::warning::catalog index push attempt ${attempt} failed; retrying in ${delay}s..."
+            sleep "${delay}"
+          done
+
+      - name: Verify published catalog index
+        shell: bash
+        env:
+          CATALOG_REGISTRY: ${{ inputs.catalog_registry }}
+          PLUGIN_KIND: ${{ inputs.plugin_kind }}
+          PLUGIN_NAME: ${{ inputs.plugin_name }}
+        run: |
+          set -euo pipefail
+
+          VERSION="${GITHUB_REF#refs/tags/v}"
+          delays=(2 5 10)
+          attempt=0
+          last_reason=""
+
+          while true; do
+            attempt=$((attempt + 1))
+            last_reason=""
+
+            if INDEX_JSON="$(scafctl catalog index show --catalog "${CATALOG_REGISTRY}" -o json)"; then
+              if jq -e 'type == "array"' >/dev/null 2>&1 <<< "${INDEX_JSON}"; then
+                LATEST_VERSION="$(jq -r --arg kind "${PLUGIN_KIND}" --arg name "${PLUGIN_NAME}" \
+                  '([.[] | select(type == "object" and .kind == $kind and .name == $name) | .latestVersion | select(type == "string" and length > 0)][0] // "")' \
+                  <<< "${INDEX_JSON}")"
+
+                if [[ -z "${LATEST_VERSION}" ]]; then
+                  last_reason="entry ${PLUGIN_KIND}/${PLUGIN_NAME} is missing or has an empty latestVersion"
+                else
+                  rc=0
+                  VERSION="${VERSION}" LATEST_VERSION="${LATEST_VERSION}" python3 - <<'PYEOF' || rc=$?
+          import os
+          import re
+          import sys
+
+          SEMVER_RE = re.compile(
+              r"^([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$"
+          )
+
+
+          def parse_semver(raw: str):
+              m = SEMVER_RE.match(raw)
+              if not m:
+                  return None
+              return (int(m.group(1)), int(m.group(2)), int(m.group(3))), m.group(4)
+
+
+          def cmp_semver(a, b) -> int:
+              if a[0] != b[0]:
+                  return -1 if a[0] < b[0] else 1
+              if a[1] is None and b[1] is None:
+                  return 0
+              if a[1] is None:
+                  return 1
+              if b[1] is None:
+                  return -1
+              pa, pb = a[1].split("."), b[1].split(".")
+              for ia, ib in zip(pa, pb):
+                  if ia == ib:
+                      continue
+                  na, nb = ia.isdigit(), ib.isdigit()
+                  if na and nb:
+                      vi, vj = int(ia), int(ib)
+                      if vi != vj:
+                          return -1 if vi < vj else 1
+                      continue
+                  if na != nb:
+                      return -1 if na else 1
+                  return -1 if ia < ib else 1
+              return -1 if len(pa) < len(pb) else (1 if len(pa) > len(pb) else 0)
+
+
+          latest_raw = os.environ["LATEST_VERSION"]
+          target_raw = os.environ["VERSION"]
+          latest = parse_semver(latest_raw)
+          target = parse_semver(target_raw)
+          if latest is None or target is None:
+              sys.stderr.write(
+                  f"Unable to parse semver: latestVersion={latest_raw!r}, version={target_raw!r}\n"
+              )
+              sys.exit(2)
+
+          sys.exit(0 if cmp_semver(latest, target) >= 0 else 1)
+          PYEOF
+                  if [[ "${rc}" -eq 0 ]]; then
+                    echo "Verified catalog-index entry ${PLUGIN_KIND}/${PLUGIN_NAME}: latestVersion=${LATEST_VERSION} (released ${VERSION})"
+                    exit 0
+                  elif [[ "${rc}" -eq 1 ]]; then
+                    last_reason="published latestVersion is '${LATEST_VERSION}', which is older than released '${VERSION}'"
+                  elif [[ "${rc}" -eq 2 ]]; then
+                    last_reason="published latestVersion '${LATEST_VERSION}' or target '${VERSION}' is not valid semver"
+                  else
+                    last_reason="semver comparison failed with unexpected exit code ${rc}"
+                  fi
+                fi
+              else
+                last_reason="scafctl catalog index show returned non-array or invalid JSON"
+              fi
+            else
+              last_reason="scafctl catalog index show exited non-zero"
+            fi
+
+            if [[ "${attempt}" -gt "${#delays[@]}" ]]; then
+              echo "::error::Published catalog-index at ${CATALOG_REGISTRY} does not reflect ${PLUGIN_KIND}/${PLUGIN_NAME}@${VERSION} (${last_reason}). GHCR package enumeration likely returned 401/403 and caused 'scafctl catalog index push' to silently fall back to the prior index."
+              exit 1
+            fi
+
+            delay="${delays[$((attempt - 1))]}"
+            echo "::warning::catalog-index verification attempt ${attempt} failed (${last_reason}); retrying in ${delay}s..."
             sleep "${delay}"
           done

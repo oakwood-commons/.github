@@ -166,4 +166,4 @@ git push --force origin refs/tags/v1
 ## CI & Maintenance
 
 - `.github/workflows/ci.yml` runs `actionlint` (with `shellcheck`) and `zizmor` on every push and pull request targeting `main`.
-- `.github/dependabot.yml` checks for `github-actions` updates weekly so SHA-pinned actions stay current across all downstream plugin releases.
+- Centralized Renovate (`oakwood-commons/renovate`) manages `github-actions` updates so SHA-pinned actions stay current across all reusable workflows and downstream plugin releases.

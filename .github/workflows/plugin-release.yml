@@ -538,7 +538,7 @@ jobs:
     if: needs.publish-catalog.outputs.artifact_ref != ''
     # Keep the major tag ref (not a commit SHA) so Fulcio's OIDC SAN matches
     # scafctl's trust policy (@refs/tags/sign-plugin/v[0-9]+$).
-    uses: oakwood-commons/scafctl/.github/workflows/sign-plugin.yml@sign-plugin/v1 # zizmor: ignore[unpinned-uses]
+    uses: oakwood-commons/scafctl/.github/workflows/sign-plugin.yml@e3ccf43bcc91c10b5b11a959ac9789797b48fff5 # sign-plugin/v1 # zizmor: ignore[unpinned-uses]
     permissions:
       id-token: write
       packages: write

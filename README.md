@@ -130,7 +130,7 @@ For standard (non-plugin) Go repositories, omit `plugin_name` and `plugin_kind` 
 | `plugin_kind` | `string` | No | `provider` | Plugin kind: `provider` or `auth-handler`. |
 | `binary_name` | `string` | No | `""` | Binary name under `./cmd/<binary_name>/` (defaults to the caller repository name). |
 | `golangci_lint_version` | `string` | No | `v2.15.0` | `golangci-lint` version passed to `golangci-lint-action`. |
-| `cross_compile` | `boolean` | No | `true` | Verify `CGO_ENABLED=0` cross-compilation for `windows/amd64`, `darwin/arm64`, and `linux/arm64`. |
+| `cross_compile` | `boolean` | No | `true` | Verify `CGO_ENABLED=0` cross-compilation for `linux/arm64`, `darwin/amd64`, `darwin/arm64`, `windows/amd64`, and `windows/arm64`. |
 | `run_govulncheck` | `boolean` | No | `true` | Run `govulncheck` against `./...`. |
 | `codecov` | `boolean` | No | `true` | Upload `coverage.out` to Codecov on `push` events (`fail_ci_if_error: false`). |
 | `scafctl_version` | `string` | No | `latest` | `scafctl` release tag to install (`vX.Y.Z`) or `latest` (used by `Validate`). |

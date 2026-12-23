@@ -24,7 +24,7 @@ on:
         type: string
         default: 'v2.15.0'
       cross_compile:
-        description: 'Verify cross-OS compilation (windows/amd64, darwin/arm64, linux/arm64)'
+        description: 'Verify cross-OS compilation (linux/arm64, darwin/amd64, darwin/arm64, windows/amd64, windows/arm64)'
         required: false
         type: boolean
         default: true
@@ -173,7 +173,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          for target in windows/amd64 darwin/arm64 linux/arm64; do
+          for target in linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
             echo "Cross-compiling for ${target}..."
             GOOS="${target%/*}" GOARCH="${target#*/}" CGO_ENABLED=0 go build ./...
           done

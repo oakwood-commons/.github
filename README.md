@@ -86,6 +86,52 @@ cosign verify \
   "ghcr.io/oakwood-commons/providers/sleep:0.5.0"
 ```
 
+### `go-lib-release.yml@v1`
+
+Publishes `scafctl`/`kvx`-styled GitHub Releases for pure Go library repositories (such as `celexp`, `scafctl-plugin-sdk`, `httpc`, and `event-reactor`) with grouped Conventional Commit changelogs, Go module quick-install instructions, and `pkg.go.dev` documentation links.
+
+#### Caller Example
+
+Add `.github/workflows/release.yaml` in a Go library repository:
+
+```yaml
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+jobs:
+  release:
+    uses: oakwood-commons/.github/.github/workflows/go-lib-release.yml@v1
+    permissions:
+      contents: write
+```
+
+Repositories with a custom Go module path or documentation site can pass optional inputs under `with:`:
+
+```yaml
+    with:
+      module_path: github.com/oakwood-commons/celexp
+      docs_url: https://pkg.go.dev/github.com/oakwood-commons/celexp
+```
+
+#### Inputs
+
+| Input | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `module_path` | `string` | No | `""` | Go module import path; defaults to the `module` directive parsed from `go.mod`. |
+| `docs_url` | `string` | No | `""` | Documentation URL override (`https://...`); defaults to `https://pkg.go.dev/<module_path>@<tag>`. |
+| `run_govulncheck` | `boolean` | No | `true` | Run `govulncheck ./...` during pre-release verification. |
+| `verify_main_ancestor` | `boolean` | No | `true` | Verify the tagged commit is an ancestor of `origin/main` before publishing. |
+
+#### Pipeline Stages
+
+1. **Verify (`contents: read`)**: Validates workflow inputs (`module_path`, `docs_url`) and semver tag ref (`refs/tags/vX.Y.Z[-prerelease]`), optionally verifies the tagged commit is an ancestor of `origin/main`, requires a root `go.mod` (parsing `module` when `module_path` is empty and reading the Go version for setup), and runs `go test -race -count=1 ./...` plus optional `govulncheck ./...`.
+2. **Publish Release (`contents: write`)**: Resolves the previous ancestor semver tag (preferring the highest prior stable tag for stable releases), collects non-merge commits and GitHub `@login` handles, groups Conventional Commits into `scafctl`/`kvx`-styled changelog sections (with a `Maintenance` fallback for chore-only patch releases), prepends the collapsible Go Module quick-install snippet and documentation link, and idempotently creates or updates the GitHub Release (marking prerelease tags as `--prerelease` and stable tags as `--latest`).
+
 ### `go-ci.yml@v1`
 
 Runs standardized Go CI checks (`DCO`, `Lint`, `Test`, and optional `scafctl` plugin `Validate`) for Oakwood Commons Go repositories and `scafctl` plugins.

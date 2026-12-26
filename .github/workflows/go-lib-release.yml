@@ -1,0 +1,726 @@
+name: Release Go Library
+
+on:
+  workflow_call:
+    inputs:
+      module_path:
+        description: 'Go module import path (defaults to the module directive in go.mod)'
+        required: false
+        type: string
+        default: ''
+      docs_url:
+        description: 'Documentation URL override (defaults to https://pkg.go.dev/<module_path>@<tag>)'
+        required: false
+        type: string
+        default: ''
+      run_govulncheck:
+        description: 'Run govulncheck vulnerability scan'
+        required: false
+        type: boolean
+        default: true
+      verify_main_ancestor:
+        description: 'Verify the tagged commit is an ancestor of origin/main before publishing'
+        required: false
+        type: boolean
+        default: true
+
+permissions: {}
+
+jobs:
+  verify:
+    name: Verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Validate workflow inputs and release tag
+        shell: bash
+        env:
+          GITHUB_REF: ${{ github.ref }}
+          MODULE_PATH: ${{ inputs.module_path }}
+          DOCS_URL: ${{ inputs.docs_url }}
+        run: |
+          set -euo pipefail
+
+          if [[ "${GITHUB_REF}" == *$'\n'* || "${GITHUB_REF}" == *$'\r'* ]]; then
+            echo "::error::Invalid GITHUB_REF: newlines are not allowed."
+            exit 1
+          fi
+
+          if [[ ! "${GITHUB_REF}" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid GITHUB_REF '${GITHUB_REF}': must match ^refs/tags/v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$."
+            exit 1
+          fi
+
+          TAG="${GITHUB_REF#refs/tags/}"
+          if [[ "${TAG}" == *-* && ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*$ ]]; then
+            echo "::error::Invalid prerelease tag '${TAG}': dot-separated prerelease identifiers must be non-empty."
+            exit 1
+          fi
+
+          if [[ -n "${MODULE_PATH}" ]]; then
+            if [[ "${MODULE_PATH}" == *$'\n'* || "${MODULE_PATH}" == *$'\r'* ]]; then
+              echo "::error::Invalid module_path: newlines are not allowed."
+              exit 1
+            fi
+            if [[ ! "${MODULE_PATH}" =~ ^[A-Za-z0-9][A-Za-z0-9._~-]*(/[A-Za-z0-9._~-]+)*$ ]] || [[ "/${MODULE_PATH}/" == *"/./"* ]] || [[ "/${MODULE_PATH}/" == *"/../"* ]]; then
+              echo "::error::Invalid module_path '${MODULE_PATH}': must be a valid Go module import path without whitespace or dot segments."
+              exit 1
+            fi
+          fi
+
+          if [[ -n "${DOCS_URL}" ]]; then
+            if [[ "${DOCS_URL}" == *$'\n'* || "${DOCS_URL}" == *$'\r'* ]]; then
+              echo "::error::Invalid docs_url: newlines are not allowed."
+              exit 1
+            fi
+            DOCS_URL_RE='^https://[][A-Za-z0-9._~:/?#@!$&()*+,;=%-]+$'
+            if [[ ! "${DOCS_URL}" =~ ${DOCS_URL_RE} ]] || [[ "${DOCS_URL}" =~ ^https://([/?#:]|$) ]]; then
+              echo "::error::Invalid docs_url '${DOCS_URL}': must be an https:// URL with a non-empty host and safe URL characters."
+              exit 1
+            fi
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify tagged commit is on main
+        if: inputs.verify_main_ancestor
+        shell: bash
+        env:
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "${GITHUB_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid GITHUB_SHA '${GITHUB_SHA}': expected a 40-character lowercase hex SHA."
+            exit 1
+          fi
+
+          if ! git show-ref --verify --quiet refs/remotes/origin/main; then
+            git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          fi
+
+          if ! git merge-base --is-ancestor "${GITHUB_SHA}^{commit}" refs/remotes/origin/main; then
+            echo "::error::Tagged commit ${GITHUB_SHA} is not an ancestor of origin/main."
+            exit 1
+          fi
+
+      - name: Verify Go module configuration
+        shell: bash
+        env:
+          MODULE_PATH: ${{ inputs.module_path }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! -f go.mod ]]; then
+            echo "::error::Caller repository is missing go.mod."
+            exit 1
+          fi
+
+          if [[ -z "${MODULE_PATH}" ]]; then
+            python3 - <<'PYEOF'
+          import pathlib
+          import re
+          import sys
+
+          text = pathlib.Path("go.mod").read_text(encoding="utf-8")
+          module_path = ""
+          in_block = False
+          for raw_line in text.splitlines():
+              line = raw_line.split("//", 1)[0].strip()
+              if not line:
+                  continue
+              if in_block:
+                  if line.startswith(")"):
+                      in_block = False
+                      continue
+                  module_path = line.split()[0].strip('"')
+                  break
+              if re.match(r"^module\s*\($", line):
+                  in_block = True
+                  continue
+              if line.startswith("module ") or line.startswith("module\t"):
+                  module_path = line[len("module"):].strip().strip('"')
+                  break
+
+          if not module_path:
+              sys.stderr.write("::error::Unable to parse module directive from go.mod.\n")
+              sys.exit(1)
+
+          if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._~-]*(/[A-Za-z0-9._~-]+)*", module_path) or any(
+              seg in (".", "..") for seg in module_path.split("/")
+          ):
+              sys.stderr.write(f"::error::Invalid module path parsed from go.mod: {module_path!r}\n")
+              sys.exit(1)
+          PYEOF
+          fi
+
+      - name: Set up Go
+        # Disable Actions cache in the release workflow to prevent cache poisoning.
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Run tests
+        shell: bash
+        run: go test -race -count=1 ./...
+
+      - name: Run govulncheck
+        if: inputs.run_govulncheck
+        shell: bash
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+  release:
+    name: Publish Release
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Generate release notes and publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPO: ${{ github.repository }}
+          GITHUB_REF: ${{ github.ref }}
+          MODULE_PATH: ${{ inputs.module_path }}
+          DOCS_URL: ${{ inputs.docs_url }}
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PYEOF'
+          from __future__ import annotations
+
+          import functools
+          import json
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import sys
+          import urllib.parse
+
+          SEMVER_RE = re.compile(
+              r"^v([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([0-9A-Za-z.-]+))?$"
+          )
+          MODULE_PATH_RE = re.compile(
+              r"\A[A-Za-z0-9][A-Za-z0-9._~-]*(/[A-Za-z0-9._~-]+)*\Z"
+          )
+          DOCS_URL_RE = re.compile(
+              r"\Ahttps://[A-Za-z0-9._~:/?#\[\]@!$&()*+,;=%-]+\Z"
+          )
+          CONVENTIONAL_RE = re.compile(
+              r"^([A-Za-z][A-Za-z0-9_-]*)(?:\(([^)\r\n]+)\))?(!)?:\s*(.+)$"
+          )
+          BREAKING_BODY_RE = re.compile(r"(?m)^BREAKING[ -]CHANGE:\s*")
+          LOGIN_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_-]*(?:\[bot\])?\Z")
+
+          SECTION_TITLES = {
+              0: "### 💥 Breaking Changes",
+              1: "### 🚀 Features",
+              2: "### 🐛 Bug Fixes",
+              3: "### ⚡ Performance",
+              4: "### 🚜 Refactor",
+              5: "### 📚 Documentation",
+              6: "### ⚙️ Build & Dependencies",
+              7: "### ⚙️ Maintenance",
+              999: "### Other",
+          }
+          EXCLUDED_TYPES = {"chore", "ci", "style", "test"}
+          TYPE_TO_SECTION = {
+              "feat": 1,
+              "fix": 2,
+              "perf": 3,
+              "refactor": 4,
+              "docs": 5,
+              "build": 6,
+          }
+
+
+          def parse_semver(tag: str):
+              m = SEMVER_RE.fullmatch(tag)
+              if not m:
+                  return None
+              pre = m.group(4)
+              if pre is not None and "" in pre.split("."):
+                  return None
+              return (int(m.group(1)), int(m.group(2)), int(m.group(3))), pre
+
+
+          def cmp_semver(a, b) -> int:
+              if a[0] != b[0]:
+                  return -1 if a[0] < b[0] else 1
+              if a[1] is None and b[1] is None:
+                  return 0
+              if a[1] is None:
+                  return 1
+              if b[1] is None:
+                  return -1
+              pa, pb = a[1].split("."), b[1].split(".")
+              for ia, ib in zip(pa, pb):
+                  if ia == ib:
+                      continue
+                  na, nb = ia.isdigit(), ib.isdigit()
+                  if na and nb:
+                      vi, vj = int(ia), int(ib)
+                      if vi != vj:
+                          return -1 if vi < vj else 1
+                      continue
+                  if na != nb:
+                      return -1 if na else 1
+                  return -1 if ia < ib else 1
+              return -1 if len(pa) < len(pb) else (1 if len(pa) > len(pb) else 0)
+
+
+          def select_prev_tag(ancestor_tags: list[str], current_tag: str) -> str:
+              current_parsed = parse_semver(current_tag)
+              if current_parsed is None:
+                  raise ValueError(f"Invalid current semver tag: {current_tag!r}")
+
+              candidates = []
+              for tag in ancestor_tags:
+                  parsed = parse_semver(tag)
+                  if parsed is None:
+                      continue
+                  if cmp_semver(parsed, current_parsed) < 0:
+                      candidates.append((parsed, tag))
+
+              if not candidates:
+                  return ""
+
+              pool = candidates
+              if current_parsed[1] is None:
+                  stable = [item for item in candidates if item[0][1] is None]
+                  if stable:
+                      pool = stable
+
+              best = max(
+                  pool,
+                  key=functools.cmp_to_key(lambda a, b: cmp_semver(a[0], b[0])),
+              )
+              return best[1]
+
+
+          def validate_module_path(module_path: str) -> str:
+              if not MODULE_PATH_RE.fullmatch(module_path) or any(
+                  seg in (".", "..") for seg in module_path.split("/")
+              ):
+                  raise ValueError(f"Invalid Go module path: {module_path!r}")
+              return module_path
+
+
+          def parse_go_mod_module_path(go_mod_text: str) -> str:
+              in_block = False
+              for raw_line in go_mod_text.splitlines():
+                  line = raw_line.split("//", 1)[0].strip()
+                  if not line:
+                      continue
+                  if in_block:
+                      if line.startswith(")"):
+                          in_block = False
+                          continue
+                      return validate_module_path(line.split()[0].strip('"'))
+                  if re.match(r"^module\s*\($", line):
+                      in_block = True
+                      continue
+                  if line.startswith("module ") or line.startswith("module\t"):
+                      candidate = line[len("module"):].strip().strip('"')
+                      return validate_module_path(candidate)
+              raise ValueError("Unable to find module directive in go.mod")
+
+
+          def resolve_module_path(module_input: str, go_mod_path: pathlib.Path) -> str:
+              if module_input:
+                  return validate_module_path(module_input)
+              return parse_go_mod_module_path(go_mod_path.read_text(encoding="utf-8"))
+
+
+          def resolve_docs_link(
+              docs_url_input: str, module_path: str, tag: str
+          ) -> tuple[str, str]:
+              if docs_url_input:
+                  if not DOCS_URL_RE.fullmatch(docs_url_input):
+                      raise ValueError(f"Invalid docs_url: {docs_url_input!r}")
+                  parsed = urllib.parse.urlsplit(docs_url_input)
+                  if parsed.scheme != "https" or not parsed.hostname:
+                      raise ValueError(f"Invalid docs_url host: {docs_url_input!r}")
+                  docs_url = docs_url_input
+              else:
+                  docs_url = f"https://pkg.go.dev/{module_path}@{tag}"
+
+              stripped = docs_url.removeprefix("https://")
+              docs_label = stripped.rstrip("/") or stripped
+              return docs_url, docs_label
+
+
+          def decode_json_pages(raw: str) -> list:
+              decoder = json.JSONDecoder()
+              pages = []
+              idx = 0
+              length = len(raw)
+              while idx < length:
+                  while idx < length and raw[idx].isspace():
+                      idx += 1
+                  if idx >= length:
+                      break
+                  obj, next_idx = decoder.raw_decode(raw, idx)
+                  pages.append(obj)
+                  idx = next_idx
+              return pages
+
+
+          def extract_login(commit_obj: dict) -> str:
+              author = commit_obj.get("author")
+              if isinstance(author, dict):
+                  login = author.get("login")
+                  if isinstance(login, str) and LOGIN_RE.fullmatch(login):
+                      return login
+              return ""
+
+
+          def collect_commits(
+              repo: str, prev_tag: str, tag: str, runner=subprocess.run
+          ) -> list[tuple[str, str, str]]:
+              sha_to_login: dict[str, str] = {}
+
+              if prev_tag:
+                  prev_q = urllib.parse.quote(prev_tag, safe="")
+                  tag_q = urllib.parse.quote(tag, safe="")
+                  compare_proc = runner(
+                      [
+                          "gh",
+                          "api",
+                          "--paginate",
+                          f"repos/{repo}/compare/{prev_q}...{tag_q}",
+                      ],
+                      capture_output=True,
+                      text=True,
+                      check=False,
+                  )
+                  if compare_proc.returncode == 0 and compare_proc.stdout.strip():
+                      try:
+                          pages = decode_json_pages(compare_proc.stdout)
+                      except json.JSONDecodeError:
+                          pages = []
+
+                      if pages:
+                          total_commits = pages[0].get("total_commits")
+                          seen_shas = set()
+                          compare_commits = []
+                          for page in pages:
+                              for item in page.get("commits", []):
+                                  sha = item.get("sha")
+                                  if not sha or sha in seen_shas:
+                                      continue
+                                  seen_shas.add(sha)
+                                  sha_to_login[sha] = extract_login(item)
+                                  compare_commits.append(item)
+
+                          if isinstance(total_commits, int) and total_commits <= 250:
+                              results = []
+                              for item in compare_commits:
+                                  if len(item.get("parents", [])) > 1:
+                                      continue
+                                  msg = (item.get("commit") or {}).get("message", "")
+                                  results.append(
+                                      (
+                                          item["sha"],
+                                          msg,
+                                          sha_to_login.get(item["sha"], ""),
+                                      )
+                                  )
+                              return results
+
+              rev_range = (
+                  f"{prev_tag}^{{commit}}..{tag}^{{commit}}"
+                  if prev_tag
+                  else f"{tag}^{{commit}}"
+              )
+              rev_proc = runner(
+                  ["git", "rev-list", "--reverse", "--no-merges", rev_range],
+                  capture_output=True,
+                  text=True,
+                  check=True,
+              )
+              shas = [line.strip() for line in rev_proc.stdout.splitlines() if line.strip()]
+              if not shas:
+                  return []
+
+              missing = set(shas) - set(sha_to_login.keys())
+              if len(missing) > 50:
+                  tag_q = urllib.parse.quote(tag, safe="")
+                  max_pages = len(shas) // 100 + 3
+                  for page_num in range(1, max_pages + 1):
+                      list_proc = runner(
+                          [
+                              "gh",
+                              "api",
+                              f"repos/{repo}/commits?sha={tag_q}&per_page=100&page={page_num}",
+                          ],
+                          capture_output=True,
+                          text=True,
+                          check=False,
+                      )
+                      if list_proc.returncode != 0 or not list_proc.stdout.strip():
+                          break
+                      try:
+                          items = json.loads(list_proc.stdout)
+                      except json.JSONDecodeError:
+                          break
+                      if not isinstance(items, list) or not items:
+                          break
+                      for item in items:
+                          sha = item.get("sha")
+                          if sha in missing:
+                              sha_to_login[sha] = extract_login(item)
+                              missing.discard(sha)
+                      if not missing or len(items) < 100:
+                          break
+
+              for sha in shas:
+                  if sha in sha_to_login:
+                      continue
+                  commit_proc = runner(
+                      ["gh", "api", f"repos/{repo}/commits/{sha}"],
+                      capture_output=True,
+                      text=True,
+                      check=False,
+                  )
+                  if commit_proc.returncode == 0 and commit_proc.stdout.strip():
+                      try:
+                          item = json.loads(commit_proc.stdout)
+                          login = extract_login(item)
+                          if login:
+                              sha_to_login[sha] = login
+                      except json.JSONDecodeError:
+                          pass
+
+              results = []
+              for sha in shas:
+                  msg_proc = runner(
+                      ["git", "show", "-s", "--format=%B", sha],
+                      capture_output=True,
+                      text=True,
+                      check=True,
+                  )
+                  results.append((sha, msg_proc.stdout, sha_to_login.get(sha, "")))
+              return results
+
+
+          def classify_commit(
+              message: str, login: str
+          ) -> tuple[int | str, str]:
+              lines = message.splitlines()
+              header = lines[0].strip() if lines else ""
+              body = "\n".join(lines[1:]) if len(lines) > 1 else ""
+              author_suffix = f" (@{login})" if login else ""
+
+              m = CONVENTIONAL_RE.match(header)
+              is_breaking = bool(
+                  (m and m.group(3) == "!") or BREAKING_BODY_RE.search(body)
+              )
+
+              if m:
+                  ctype = m.group(1).lower()
+                  scope = (m.group(2) or "").strip()
+                  desc = m.group(4).strip()
+                  if scope:
+                      bullet = f"* **{scope}:** {desc}{author_suffix}"
+                  else:
+                      bullet = f"* {desc}{author_suffix}"
+              else:
+                  ctype = None
+                  bullet = f"* {header}{author_suffix}" if header else f"* (empty commit message){author_suffix}"
+
+              if is_breaking:
+                  return 0, bullet
+              if ctype in EXCLUDED_TYPES:
+                  return "maintenance", bullet
+              if ctype in TYPE_TO_SECTION:
+                  return TYPE_TO_SECTION[ctype], bullet
+              return 999, bullet
+
+
+          def render_release_notes(
+              repo: str,
+              tag: str,
+              prev_tag: str,
+              module_path: str,
+              docs_url: str,
+              docs_label: str,
+              commits: list[tuple[str, str, str]],
+          ) -> str:
+              grouped: dict[int, list[str]] = {}
+              maintenance: list[str] = []
+
+              for _, message, login in commits:
+                  key, bullet = classify_commit(message, login)
+                  if key == "maintenance":
+                      maintenance.append(bullet)
+                  else:
+                      grouped.setdefault(key, []).append(bullet)
+
+              if not grouped and maintenance:
+                  grouped[7] = maintenance
+
+              changelog_parts = ["## Changelog"]
+              if grouped:
+                  for order in sorted(grouped.keys()):
+                      changelog_parts.append(SECTION_TITLES[order])
+                      changelog_parts.extend(grouped[order])
+              else:
+                  changelog_parts.append("* No commits in this release range.")
+
+              if prev_tag:
+                  prev_q = urllib.parse.quote(prev_tag, safe="")
+                  tag_q = urllib.parse.quote(tag, safe="")
+                  full_changelog_url = f"https://github.com/{repo}/compare/{prev_q}...{tag_q}"
+              else:
+                  tag_q = urllib.parse.quote(tag, safe="")
+                  full_changelog_url = f"https://github.com/{repo}/commits/{tag_q}"
+
+              lines = [
+                  "<details>",
+                  f"<summary><strong>📦 Quick Install / Upgrade to {tag}</strong> (Go Module)</summary>",
+                  "",
+                  "```bash",
+                  f"go get {module_path}@{tag}",
+                  "go mod tidy",
+                  "```",
+                  "",
+                  f"Documentation: [{docs_label}]({docs_url})",
+                  "</details>",
+                  "",
+                  *changelog_parts,
+                  "",
+                  "---",
+                  "",
+                  f"**Full Changelog**: {full_changelog_url}",
+                  "",
+              ]
+              return "\n".join(lines)
+
+
+          def publish_release(
+              repo: str,
+              tag: str,
+              notes_file: str,
+              is_prerelease: bool,
+              runner=subprocess.run,
+          ) -> None:
+              view_proc = runner(
+                  ["gh", "release", "view", tag, "--repo", repo],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if view_proc.returncode == 0:
+                  runner(
+                      [
+                          "gh",
+                          "release",
+                          "edit",
+                          tag,
+                          "--repo",
+                          repo,
+                          "--title",
+                          tag,
+                          "--notes-file",
+                          notes_file,
+                          "--draft=false",
+                          f"--prerelease={'true' if is_prerelease else 'false'}",
+                      ],
+                      check=True,
+                  )
+                  return
+
+              if "release not found" in (view_proc.stderr or "").lower():
+                  cmd = [
+                      "gh",
+                      "release",
+                      "create",
+                      tag,
+                      "--repo",
+                      repo,
+                      "--verify-tag",
+                      "--title",
+                      tag,
+                      "--notes-file",
+                      notes_file,
+                  ]
+                  cmd.append("--prerelease" if is_prerelease else "--latest")
+                  runner(cmd, check=True)
+                  return
+
+              sys.stderr.write(view_proc.stderr or "gh release view failed\n")
+              sys.exit(view_proc.returncode or 1)
+
+
+          def main() -> None:
+              repo = os.environ["GITHUB_REPO"]
+              ref = os.environ["GITHUB_REF"]
+              if not ref.startswith("refs/tags/"):
+                  raise ValueError(f"Expected refs/tags/* ref, got {ref!r}")
+              tag = ref[len("refs/tags/"):]
+              parsed = parse_semver(tag)
+              if parsed is None:
+                  raise ValueError(f"Invalid semver tag: {tag!r}")
+              is_prerelease = parsed[1] is not None
+
+              module_path = resolve_module_path(
+                  os.environ.get("MODULE_PATH", "").strip(),
+                  pathlib.Path("go.mod"),
+              )
+              docs_url, docs_label = resolve_docs_link(
+                  os.environ.get("DOCS_URL", "").strip(),
+                  module_path,
+                  tag,
+              )
+
+              tag_proc = subprocess.run(
+                  ["git", "tag", "--merged", "HEAD"],
+                  capture_output=True,
+                  text=True,
+                  check=True,
+              )
+              ancestor_tags = [
+                  line.strip()
+                  for line in tag_proc.stdout.splitlines()
+                  if line.strip()
+              ]
+              prev_tag = select_prev_tag(ancestor_tags, tag)
+
+              commits = collect_commits(repo, prev_tag, tag)
+              notes = render_release_notes(
+                  repo=repo,
+                  tag=tag,
+                  prev_tag=prev_tag,
+                  module_path=module_path,
+                  docs_url=docs_url,
+                  docs_label=docs_label,
+                  commits=commits,
+              )
+
+              notes_path = os.path.join(
+                  os.environ["RUNNER_TEMP"], "release-notes.md"
+              )
+              pathlib.Path(notes_path).write_text(notes, encoding="utf-8")
+              publish_release(repo, tag, notes_path, is_prerelease)
+
+
+          if __name__ == "__main__":
+              main()
+          PYEOF

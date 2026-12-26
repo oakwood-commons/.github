@@ -640,6 +640,7 @@ jobs:
                           tag,
                           "--notes-file",
                           notes_file,
+                          "--draft=false",
                           f"--prerelease={'true' if is_prerelease else 'false'}",
                       ],
                       check=True,

@@ -174,25 +174,25 @@ jobs:
             abbrev: -1
             format: '{{- $parts := split .Message ":" -}}{{- $head := index $parts 0 -}}{{- if and (gt (len $parts) 1) (not (contains $head " ")) -}}{{- $body := trim (trimprefix .Message (printf "%s:" $head)) -}}{{- if and (contains $head "(") (contains $head ")") -}}{{- $scope := index (split (index (split $head "(") 1) ")") 0 -}}**{{ $scope }}:** {{ $body }}{{- else -}}{{ $body }}{{- end -}}{{- else -}}{{ .Message }}{{- end -}}{{- if .Logins }} ({{ .Logins | englishJoin }}){{- end -}}'
             groups:
-              - title: "Breaking Changes"
+              - title: "💥 Breaking Changes"
                 regexp: '^[a-zA-Z]+(\([^)]+\))?!:.+$'
                 order: 0
-              - title: "Features"
+              - title: "🚀 Features"
                 regexp: '^feat(\([^)]+\))?:.+$'
                 order: 1
-              - title: "Bug Fixes"
+              - title: "🐛 Bug Fixes"
                 regexp: '^fix(\([^)]+\))?:.+$'
                 order: 2
-              - title: "Performance"
+              - title: "⚡ Performance"
                 regexp: '^perf(\([^)]+\))?:.+$'
                 order: 3
-              - title: "Refactor"
+              - title: "🚜 Refactor"
                 regexp: '^refactor(\([^)]+\))?:.+$'
                 order: 4
-              - title: "Documentation"
+              - title: "📚 Documentation"
                 regexp: '^docs(\([^)]+\))?:.+$'
                 order: 5
-              - title: "Build & Dependencies"
+              - title: "⚙️ Build & Dependencies"
                 regexp: '^build(\([^)]+\))?:.+$'
                 order: 6
               - title: "Other"
@@ -204,13 +204,24 @@ jobs:
           EOF
           fi
 
-          yq eval-all '(select(fileIndex == 0) * select(fileIndex == 1)) | .checksum.name_template = (.checksum.name_template // "checksums.txt")' \
-            .goreleaser.yaml "${RUNNER_TEMP}/goreleaser-overlay.yaml" \
+          yq eval-all '
+            (select(fileIndex == 0) * select(fileIndex == 1))
+            | .checksum.name_template = (.checksum.name_template // "checksums.txt")
+            | with(select(.changelog.groups != null) | .changelog.groups[];
+                select(.title == "Breaking Changes").title = "💥 Breaking Changes" |
+                select(.title == "Features").title = "🚀 Features" |
+                select(.title == "Bug Fixes").title = "🐛 Bug Fixes" |
+                select(.title == "Performance").title = "⚡ Performance" |
+                select(.title == "Refactor").title = "🚜 Refactor" |
+                select(.title == "Documentation").title = "📚 Documentation" |
+                select(.title == "Build & Dependencies").title = "⚙️ Build & Dependencies"
+              )
+          ' .goreleaser.yaml "${RUNNER_TEMP}/goreleaser-overlay.yaml" \
             > "${RUNNER_TEMP}/.goreleaser.ci.yaml"
 
           cat <<EOF > "${RUNNER_TEMP}/release-header.md"
           <details>
-          <summary><strong>Quick Install (${TAG})</strong></summary>
+          <summary><strong>📦 Quick Install / Upgrade to ${TAG}</strong> (macOS · Linux · Windows)</summary>
 
           **Install via \`scafctl\` catalog**
           \`\`\`bash
@@ -231,9 +242,16 @@ jobs:
 
           cat <<EOF > "${RUNNER_TEMP}/release-footer.md"
           ---
+          {{- if .PreviousTag }}
+
+          **Full Changelog**: https://github.com/${GITHUB_REPO}/compare/{{ .PreviousTag }}...{{ .Tag }}
+          {{- else }}
+
+          **Full Changelog**: https://github.com/${GITHUB_REPO}/commits/{{ .Tag }}
+          {{- end }}
 
           <details>
-          <summary><strong>Verify Checksums &amp; Cosign Signature</strong></summary>
+          <summary><strong>🔐 Verify Checksums &amp; Cosign Signature</strong></summary>
 
           **Verify release checksums**
           \`\`\`bash
